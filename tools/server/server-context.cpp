@@ -136,6 +136,7 @@ struct server_slot {
 
         llama_memory_seq_rm(llama_get_memory(ctx), id, -1, -1);
         prompt.tokens.clear();
+        prompt.checkpoints.clear();
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -2346,7 +2347,17 @@ private:
                             // the largest pos_min required for a checkpoint to be useful
                             const auto pos_min_thold = std::max(0, pos_next - n_swa);
 
-                            if (n_past > 0 && n_past < slot.prompt.n_tokens()) {
+                            // for hybrid/recurrent models, seq_rm cannot partially truncate
+                            // the recurrent state, so we must restore from a checkpoint
+                            // whenever re-evaluation of cached tokens is needed.
+                            // this includes:
+                            //   - prompt changed (n_past < slot.prompt.n_tokens())
+                            //   - identical prompt needing TAG_PROMPT_LOGITS re-eval
+                            const bool needs_recr_checkpoint =
+                                llama_model_is_recurrent(model) || llama_model_is_hybrid(model);
+
+                            if (n_past > 0 && (n_past < slot.prompt.n_tokens() ||
+                                               (needs_recr_checkpoint && n_past == slot.task->n_tokens()))) {
                                 const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx), slot.id);
                                 if (pos_min == -1) {
                                     SLT_ERR(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min);
@@ -2396,7 +2407,7 @@ private:
                                     SLT_WRN(slot, "%s\n", st1.str().c_str());
                                 }
 
-                                if (pos_min >= pos_min_thold) {
+                                if (pos_min >= pos_min_thold || needs_recr_checkpoint) {
                                     SLT_WRN(slot, "n_past = %d, slot.prompt.tokens.size() = %d, seq_id = %d, pos_min = %d, n_swa = %d\n", n_past, (int) slot.prompt.tokens.size(), slot.id, pos_min, n_swa);
 
                                     // search for a context checkpoint
