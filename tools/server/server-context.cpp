@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <filesystem>
 
@@ -46,6 +47,173 @@ enum server_state {
     SERVER_STATE_LOADING_MODEL,  // Server is starting up, model not fully loaded yet
     SERVER_STATE_READY,          // Server is ready and model is loaded
 };
+
+//
+// slot checkpoint companion file (.checkpoints)
+//
+// The slot save/restore endpoints rely on llama_state_seq_save_file /
+// llama_state_seq_load_file, which only serialize the raw memory state and
+// the token sequence. For recurrent and hybrid models, the server also
+// maintains intermediate "checkpoint" snapshots in slot.prompt.checkpoints
+// that allow partial re-evaluation without reprocessing the whole prompt
+// from scratch. Those are a server-level concept; to avoid touching the
+// libllama state file format (and to stay byte-for-byte compatible with
+// unmodified llama-server builds), we persist them to a separate companion
+// file named "<filepath>.checkpoints" alongside the main save file.
+//
+// Layout (all integers little-endian):
+//   uint32_t magic   = SERVER_SLOT_CHECKPOINTS_MAGIC   ('CHKP')
+//   uint32_t version = SERVER_SLOT_CHECKPOINTS_VERSION
+//   uint32_t n_checkpoints
+//   repeat n_checkpoints:
+//       int32_t  pos_min
+//       int32_t  pos_max
+//       int64_t  n_tokens
+//       uint64_t data_size
+//       uint8_t  data[data_size]
+//
+
+static constexpr uint32_t SERVER_SLOT_CHECKPOINTS_MAGIC   = 0x43484B50; // 'CHKP'
+static constexpr uint32_t SERVER_SLOT_CHECKPOINTS_VERSION = 1;
+
+static std::string slot_checkpoints_companion_path(const std::string & filepath) {
+    return filepath + ".checkpoints";
+}
+
+// Write checkpoints to a companion file alongside `filepath`. When the list
+// is empty, any stale companion file from a previous save is removed so that
+// a later restore does not pick up data that no longer matches the slot.
+// Returns the number of bytes written to the companion file (0 when no file
+// was produced or the write failed - in which case a warning is logged).
+static size_t slot_checkpoints_write_file(const std::string & filepath, const std::list<server_prompt_checkpoint> & checkpoints) {
+    const std::string companion_path = slot_checkpoints_companion_path(filepath);
+
+    if (checkpoints.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(companion_path, ec);
+        return 0;
+    }
+
+    std::ofstream f(companion_path, std::ios::binary | std::ios::trunc);
+    if (!f) {
+        SRV_WRN("failed to open slot checkpoint companion file for writing: %s\n", companion_path.c_str());
+        return 0;
+    }
+
+    auto write_raw = [&](const void * src, size_t n) {
+        f.write(reinterpret_cast<const char *>(src), (std::streamsize) n);
+    };
+
+    const uint32_t magic   = SERVER_SLOT_CHECKPOINTS_MAGIC;
+    const uint32_t version = SERVER_SLOT_CHECKPOINTS_VERSION;
+    const uint32_t n_ckpt  = (uint32_t) checkpoints.size();
+
+    write_raw(&magic,   sizeof(magic));
+    write_raw(&version, sizeof(version));
+    write_raw(&n_ckpt,  sizeof(n_ckpt));
+
+    for (const auto & c : checkpoints) {
+        const int32_t  pos_min   = c.pos_min;
+        const int32_t  pos_max   = c.pos_max;
+        const int64_t  n_tokens  = c.n_tokens;
+        const uint64_t data_size = (uint64_t) c.data.size();
+
+        write_raw(&pos_min,   sizeof(pos_min));
+        write_raw(&pos_max,   sizeof(pos_max));
+        write_raw(&n_tokens,  sizeof(n_tokens));
+        write_raw(&data_size, sizeof(data_size));
+        if (data_size > 0) {
+            write_raw(c.data.data(), c.data.size());
+        }
+    }
+
+    const std::streamoff written = f.tellp();
+    f.close();
+
+    if (!f) {
+        SRV_WRN("failed to write slot checkpoint companion file: %s\n", companion_path.c_str());
+        std::error_code ec;
+        std::filesystem::remove(companion_path, ec);
+        return 0;
+    }
+
+    return written > 0 ? (size_t) written : 0;
+}
+
+// Read checkpoints from the companion file, replacing the contents of
+// `checkpoints`. A missing companion file is treated as "no checkpoints
+// available" (0 bytes read, list left empty) so that save files produced by
+// unmodified llama-server builds continue to restore without error.
+// Corrupt or truncated files are reported with a warning and ignored.
+static size_t slot_checkpoints_read_file(const std::string & filepath, std::list<server_prompt_checkpoint> & checkpoints) {
+    checkpoints.clear();
+
+    const std::string companion_path = slot_checkpoints_companion_path(filepath);
+
+    std::error_code ec;
+    if (!std::filesystem::exists(companion_path, ec)) {
+        return 0;
+    }
+
+    std::ifstream f(companion_path, std::ios::binary);
+    if (!f) {
+        SRV_WRN("failed to open slot checkpoint companion file for reading: %s\n", companion_path.c_str());
+        return 0;
+    }
+
+    auto read_raw = [&](void * dst, size_t n) {
+        f.read(reinterpret_cast<char *>(dst), (std::streamsize) n);
+        return (size_t) f.gcount() == n;
+    };
+
+    uint32_t magic   = 0;
+    uint32_t version = 0;
+    uint32_t n_ckpt  = 0;
+
+    if (!read_raw(&magic, sizeof(magic)) || !read_raw(&version, sizeof(version)) || !read_raw(&n_ckpt, sizeof(n_ckpt))) {
+        SRV_WRN("slot checkpoint companion file is truncated: %s\n", companion_path.c_str());
+        return 0;
+    }
+
+    if (magic != SERVER_SLOT_CHECKPOINTS_MAGIC || version != SERVER_SLOT_CHECKPOINTS_VERSION) {
+        SRV_WRN("slot checkpoint companion file has unknown (magic, version): %s (magic=0x%08x, version=%u)\n", companion_path.c_str(), magic, version);
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < n_ckpt; ++i) {
+        int32_t  pos_min   = 0;
+        int32_t  pos_max   = 0;
+        int64_t  n_tokens  = 0;
+        uint64_t data_size = 0;
+
+        if (!read_raw(&pos_min,   sizeof(pos_min))  ||
+            !read_raw(&pos_max,   sizeof(pos_max))  ||
+            !read_raw(&n_tokens,  sizeof(n_tokens)) ||
+            !read_raw(&data_size, sizeof(data_size))) {
+            SRV_WRN("slot checkpoint companion file is truncated at checkpoint %u/%u: %s\n", i, n_ckpt, companion_path.c_str());
+            checkpoints.clear();
+            return 0;
+        }
+
+        server_prompt_checkpoint c{
+            /*.pos_min  =*/ pos_min,
+            /*.pos_max  =*/ pos_max,
+            /*.n_tokens =*/ n_tokens,
+            /*.data     =*/ std::vector<uint8_t>(data_size),
+        };
+
+        if (data_size > 0 && !read_raw(c.data.data(), c.data.size())) {
+            SRV_WRN("slot checkpoint companion file is truncated in checkpoint %u/%u data: %s\n", i, n_ckpt, companion_path.c_str());
+            checkpoints.clear();
+            return 0;
+        }
+
+        checkpoints.emplace_back(std::move(c));
+    }
+
+    const std::streamoff bytes_read = f.tellg();
+    return bytes_read > 0 ? (size_t) bytes_read : 0;
+}
 
 struct server_slot {
     int id;
@@ -1856,6 +2024,10 @@ private:
                     const llama_tokens & tokens = slot->prompt.tokens.get_text_tokens();
                     const size_t nwrite = llama_state_seq_save_file(ctx, filepath.c_str(), slot->id, tokens.data(), token_count);
 
+                    // persist server-side prompt checkpoints in a companion file so that recurrent
+                    // and hybrid models can still reuse them after a slot restore
+                    const size_t nwrite_ckpt = slot_checkpoints_write_file(filepath, slot->prompt.checkpoints);
+
                     const int64_t t_end = ggml_time_us();
                     const double t_save_ms = (t_end - t_start) / 1000.0;
 
@@ -1865,7 +2037,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = token_count;
-                    res->n_bytes  = nwrite;
+                    res->n_bytes  = nwrite + nwrite_ckpt;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -1896,12 +2068,18 @@ private:
                     size_t nread = llama_state_seq_load_file(ctx, filepath.c_str(), slot->id, tokens.data(), tokens.size(), &token_count);
                     if (nread == 0) {
                         slot->prompt.tokens.clear(); // KV may already been invalidated?
+                        slot->prompt.checkpoints.clear();
                         send_error(task, "Unable to restore slot, no available space in KV cache or invalid slot save file", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
                     tokens.resize(token_count);
                     slot->prompt.tokens.clear();
                     slot->prompt.tokens.insert(tokens);
+
+                    // restore server-side prompt checkpoints from the companion file (if any);
+                    // a missing companion file is not an error - it just means the save was
+                    // produced by an older / unmodified llama-server build
+                    const size_t nread_ckpt = slot_checkpoints_read_file(filepath, slot->prompt.checkpoints);
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -1912,7 +2090,7 @@ private:
                     res->filename = filename;
                     res->is_save  = false;
                     res->n_tokens = token_count;
-                    res->n_bytes  = nread;
+                    res->n_bytes  = nread + nread_ckpt;
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
